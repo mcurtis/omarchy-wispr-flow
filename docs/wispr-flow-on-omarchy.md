@@ -2,8 +2,10 @@
 
 How to install Wispr Flow on Omarchy, and the four fixes it needs before
 push-to-talk, the shortcuts, the Flow bar and browser sign-in all work. Every
-step here was carried out and verified on Omarchy 4.0.3 (Arch, Hyprland 0.56.2,
-Wayland) with Wispr Flow 1.6.7 from AUR package `wispr-flow-appimage` 1.0.3.
+step here was carried out on Omarchy 4.0.3 (Arch, Hyprland 0.56.2, Wayland)
+with Wispr Flow 1.6.7 from AUR package `wispr-flow-appimage` 1.0.3, and
+rechecked on Omarchy 4.0.4 after upgrading to Wispr Flow 1.6.957
+(`wispr-flow-appimage` 1.0.4).
 
 Wispr Flow has no official Linux build. This guide uses the unofficial port,
 [wispr-flow-linux/wispr-flow-linux](https://github.com/wispr-flow-linux/wispr-flow-linux),
@@ -109,10 +111,12 @@ writable. The rule above covers `/dev/uinput` too, for machines without it.
 **Symptom.** The push-to-talk shortcut is labelled "Ctrl + Win", but pressing it
 does nothing.
 
-**Why.** Wispr seeds a new Linux profile with its macOS chords, and the key
-they need is stored as `-1`, which matches no key on Linux. Upstream tracks
-this as issues #33 and #46, and the open PR #55 fixes the seeding for future
-builds.
+**Why.** Builds before port 1.0.4 seeded a new Linux profile with Wispr's
+macOS chords, and the key they need is stored as `-1`, which matches no key on
+Linux (issues #33 and #46). Port 1.0.4 seeds new profiles with the Windows
+chords instead, Ctrl+Meta for push-to-talk, so a profile created by 1.0.4 or
+later does not need this fix. A profile created by an older build keeps its
+`-1` entries after the upgrade.
 
 **Fix.** In onboarding, or later in **Settings → Shortcuts**, choose **Edit
 shortcut** for push-to-talk and record a chord you can press, for example
@@ -213,11 +217,19 @@ Wispr Flow, which hands the link to the running one and exits.
 Add one line to `~/.config/hypr/autostart.lua`:
 
 ```lua
-o.launch_on_start("wispr-flow")
+o.launch_on_start("wispr-flow --hidden")
 ```
 
-Wispr Flow runs a single instance: a second launch passes control to the one
-already running, so launching it again is harmless.
+`--hidden` marks the start as a login start, so from port 1.0.4 the app
+stays in the background instead of opening the Hub. Wispr Flow runs a single
+instance: a second launch passes control to the one already running, so
+launching it again is harmless.
+
+From port 1.0.4, Wispr's own **Open at login** setting also works: switching
+it on writes `~/.config/autostart/wispr-flow.desktop`, which uwsm starts at
+login on Omarchy. A profile that had the setting on under an older build has
+no entry until the setting is switched off and on again. Use either this or
+the Hyprland line; with both, the second launch exits.
 
 ## Where things live
 
@@ -228,8 +240,14 @@ already running, so launching it again is harmless.
 | Input helper | `/opt/wispr-flow-appimage/usr/lib/wispr-flow/resources/Release/wispr-flow-linux-helper` |
 | Launcher log (Electron output) | `~/.cache/wispr-flow/launcher.log` |
 | Settings and preferences | `~/.config/Wispr Flow/config.json` |
+| History database and backups | `~/.config/Wispr Flow/flow.sqlite`, `~/.config/Wispr Flow/backups/` |
 | udev rule (Fix 1) | `/etc/udev/rules.d/70-wispr-flow-uinput.rules` |
 | URL handler (Fix 4) | `~/.local/share/applications/wispr-flow-appimage.desktop` |
+
+Builds before port 1.0.4 kept the database and backups in
+`~/Library/Application Support/Wispr Flow`. The 1.0.4 launcher moves them into
+`~/.config/Wispr Flow` the first time it starts while no older instance is
+running, and `wispr-flow --doctor` warns while the old directory remains.
 
 The bar plugin reads the launcher log to tell starting and processing apart;
 see [How it works](../README.md#how-it-works).
@@ -241,13 +259,14 @@ yay -R wispr-flow-appimage
 rm ~/.local/share/applications/wispr-flow-appimage.desktop
 update-desktop-database ~/.local/share/applications
 rm -rf ~/.cache/wispr-flow ~/.config/Wispr\ Flow
+rm -f ~/.config/autostart/wispr-flow.desktop
 ```
 
 Then, as root, delete `/etc/udev/rules.d/70-wispr-flow-uinput.rules` (or the
 copy under `/usr/lib/udev/rules.d/` if you used `--install-udev-rules`) and run
 `udevadm control --reload-rules`. Finally remove the two `o.window` rules from
-`~/.config/hypr/hyprland.lua` and the `o.launch_on_start("wispr-flow")` line
-from `~/.config/hypr/autostart.lua`.
+`~/.config/hypr/hyprland.lua` and the `o.launch_on_start("wispr-flow --hidden")`
+line from `~/.config/hypr/autostart.lua`.
 
 Deleting `~/.config/Wispr Flow` removes your local settings and history; your
 account stays with Wispr.
@@ -258,6 +277,4 @@ account stays with Wispr.
   pressed on Wayland.
 - **#44**: the Flow bar's transparent surface intercepts clicks, which is why
   Fix 3 parks it.
-- The port packages Wispr's Windows build and has been held at Wispr 1.6.7
-  since July; PR #55 unblocks fetching newer releases.
 - Wispr Notetaker is Mac-only, so meeting recording is not available on Linux.
