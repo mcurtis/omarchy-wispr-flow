@@ -5,7 +5,7 @@ Follows the wispr-flow-linux launcher log (Electron stdout) for
 `updateDictationStatus: <state>` lines and writes one JSON object per line:
 
     {"state": "idle|starting|listening|processing", "level": 0.0-1.0 | null,
-     "log": true|false, "meter": true|false}
+     "log": true|false, "meter": true|false, "pasting": true|false}
 
 `state` is what the log says, `log` whether the log file is being followed,
 `meter` whether a level meter can run. While the log says listening, or the
@@ -40,6 +40,7 @@ import time
 
 DEFAULT_LOG = "~/.cache/wispr-flow/launcher.log"
 STATE_RE = re.compile(rb"updateDictationStatus: ([a-z_]+)")
+PASTE_REQUEST_RE = re.compile(rb"^\d\d:\d\d:\d\d\.\d+ \xe2\x80\xba Electron -> Helper: PasteText\b")
 STATE_MAP = {
     "initializing": "starting",
     "listening": "listening",
@@ -58,6 +59,10 @@ CHUNK_BYTES = RATE * 50 // 1000 * 2  # 50 ms of s16 mono => 20 Hz levels
 
 # Recovery from an app that died mid-dictation: the log never gets its idle.
 STATE_TIMEOUTS = {"starting": 15.0, "processing": 60.0, "listening": 15 * 60.0}
+# The app reports idle as soon as it sends PasteText. The Linux helper can
+# spend up to 2 s setting up the Wayland clipboard before injecting Ctrl+V.
+# This launcher log does not report delivery to the destination app.
+PASTE_GRACE = 3.0
 
 # inotify makes idle cost nothing; the slow poll only backs it up (and is the
 # whole mechanism while the log directory does not exist yet).
@@ -90,6 +95,29 @@ def parse_state(line):
     """Mapped state for a log line, or None when the line is not a status line."""
     match = STATE_RE.search(line)
     return map_state(match.group(1)) if match else None
+
+
+def open_log_writer(identity, process_name):
+    """Watch the Electron main process that writes this launcher log."""
+    if identity is None or not hasattr(os, "pidfd_open"):
+        return None
+    with os.scandir("/proc") as entries:
+        for entry in entries:
+            if not entry.name.isdecimal():
+                continue
+            try:
+                executable = os.readlink(entry.path + "/exe")
+                if os.path.basename(executable).removesuffix(" (deleted)") != process_name:
+                    continue
+                with open(entry.path + "/cmdline", "rb") as cmdline:
+                    if any(arg.startswith(b"--type=") for arg in cmdline.read(4096).split(b"\0")):
+                        continue  # Electron children also inherit the log fd.
+                log = os.stat(entry.path + "/fd/1")
+                if (log.st_dev, log.st_ino) == identity:
+                    return os.pidfd_open(int(entry.name))
+            except OSError:
+                continue  # Process gone, inaccessible, or pidfds unavailable.
+    return None
 
 
 class LogFollower:
@@ -382,8 +410,20 @@ class Status:
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
+        self.reset()
+
+    def reset(self):
         self.state = "idle"
-        self.since = clock()
+        self.since = self.clock()
+        self.paste_until = None
+
+    @property
+    def pasting(self):
+        return self.paste_until is not None
+
+    @property
+    def active(self):
+        return self.state != "idle" or self.pasting
 
     def feed(self, lines):
         changed = False
@@ -393,32 +433,49 @@ class Status:
                 self.state = state
                 self.since = self.clock()
                 changed = True
+            elif self.state == "processing" and PASTE_REQUEST_RE.match(line):
+                self.paste_until = self.clock() + PASTE_GRACE
+                changed = True
         return changed
 
     def expire(self):
         limit = STATE_TIMEOUTS.get(self.state)
-        if limit is not None and self.clock() - self.since > limit:
+        now = self.clock()
+        expired = False
+        if limit is not None and now - self.since >= limit:
             self.state = "idle"
-            self.since = self.clock()
-            return True
-        return False
+            self.since = now
+            expired = True
+        if self.pasting and now >= self.paste_until:
+            self.paste_until = None
+            expired = True
+        return expired
 
     def remaining(self):
         limit = STATE_TIMEOUTS.get(self.state)
-        return None if limit is None else max(0.0, limit - (self.clock() - self.since))
+        deadlines = []
+        if limit is not None:
+            deadlines.append(self.since + limit)
+        if self.pasting:
+            deadlines.append(self.paste_until)
+        return max(0.0, min(deadlines) - self.clock()) if deadlines else None
 
 
-def emit(out, state, level, log, meter):
-    record = {"state": state, "level": None if level is None else round(level, 3), "log": log, "meter": meter}
+def emit(out, state, level, log, meter, pasting):
+    record = {
+        "state": state, "level": None if level is None else round(level, 3),
+        "log": log, "meter": meter, "pasting": pasting,
+    }
     out.write(json.dumps(record) + "\n")
     out.flush()
 
 
-def run(log_path, meter_enabled, stdin=sys.stdin.buffer, out=sys.stdout):
+def run(log_path, meter_enabled, stdin=sys.stdin.buffer, out=sys.stdout, *, process_name="wispr-flow"):
     follower = LogFollower(log_path)
     watch = DirWatch(os.path.dirname(log_path) or ".")
     meter = Meter(meter_enabled)
     status = Status()
+    writer_fd = None
     capture_hint = False
     stdin_fd = stdin.fileno()
     os.set_blocking(stdin_fd, False)
@@ -430,12 +487,12 @@ def run(log_path, meter_enabled, stdin=sys.stdin.buffer, out=sys.stdout):
 
     def report(level=None, force=False):
         nonlocal last, last_emit
-        snapshot = (status.state, follower.present, meter.available)
+        snapshot = (status.state, follower.present, meter.available, status.pasting)
         if level is None and not force and snapshot == last:
             return
         last = snapshot
         last_emit = time.monotonic()
-        emit(out, status.state, level, follower.present, meter.available)
+        emit(out, status.state, level, follower.present, meter.available, status.pasting)
 
     report()
     try:
@@ -452,6 +509,8 @@ def run(log_path, meter_enabled, stdin=sys.stdin.buffer, out=sys.stdout):
                 fds.append(watch.fd)
             if meter.fd is not None:
                 fds.append(meter.fd)
+            if writer_fd is not None:
+                fds.append(writer_fd)
             timeout = POLL_WATCHED if watch.active else POLL_UNWATCHED
             remaining = status.remaining()
             if remaining is not None:
@@ -481,14 +540,24 @@ def run(log_path, meter_enabled, stdin=sys.stdin.buffer, out=sys.stdout):
             if watch.fd is not None and watch.fd in readable:
                 watch.drain()
 
+            was_active = status.active
             status.feed(follower.lines())
+            if writer_fd is not None and writer_fd in readable:
+                status.reset()
             status.expire()
+            if status.active and not was_active:
+                writer_fd = open_log_writer(follower.identity, process_name)
+            elif not status.active and writer_fd is not None:
+                os.close(writer_fd)
+                writer_fd = None
             report(force=time.monotonic() - last_emit >= HEARTBEAT)
 
             if meter.fd is not None and meter.fd in readable:
                 for level in meter.read_levels():
                     report(level)
     finally:
+        if writer_fd is not None:
+            os.close(writer_fd)
         meter.stop()
         follower.close()
         watch.close()
@@ -498,6 +567,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--log", default="", help="launcher log path (default %s)" % DEFAULT_LOG)
     parser.add_argument("--no-meter", action="store_true", help="never start pw-record")
+    parser.add_argument("--process-name", default="wispr-flow", help="name of the Wispr executable")
     args = parser.parse_args(argv)
     log_path = os.path.expanduser(args.log or DEFAULT_LOG)
 
@@ -507,7 +577,7 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, terminate)
     signal.signal(signal.SIGINT, terminate)
     try:
-        run(log_path, not args.no_meter)
+        run(log_path, not args.no_meter, process_name=args.process_name)
     except BrokenPipeError:
         pass
 

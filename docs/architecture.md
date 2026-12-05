@@ -52,6 +52,20 @@ what ends it: the capture stream vanishes when Wispr dies, and the log's
 timeouts — 15 seconds in starting, 60 in processing, 15 minutes in listening —
 are the fallback for machines where the PipeWire signal never fires at all.
 
+On Omarchy 4.6, starting, listening and processing hold a session D-Bus
+`org.freedesktop.ScreenSaver.Inhibit` for as long as the status helper is
+available. Wispr currently logs `idle` immediately after requesting
+`PasteText`. The helper reports a three-second grace from that request to
+cover clipboard setup and injected input, which can finish after the bar
+returns to idle. The log does not report delivery to the destination app.
+
+The D-Bus connection belongs to a child process that runs only for the hold.
+When the process exits, Omarchy drops its inhibitor and creates a new idle
+monitor. Losing the status helper ends the hold, and closing the shell closes
+the inhibitor's stdin. The status helper also polls a Linux pidfd when it
+finds the Wispr main process with the launcher log open as stdout. The
+process's exit clears both the log state and the paste grace.
+
 ## The helper
 
 The helper, `helper/wispr_flow_status.py`, is a single Python file using only

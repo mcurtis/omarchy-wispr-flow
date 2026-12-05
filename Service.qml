@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -10,14 +11,12 @@ import Quickshell.Services.Pipewire
 //   - helper/wispr_flow_status.py: follows the launcher log for the starting and
 //     processing states and samples the microphone for the level meter.
 //
-// The helper is the only process this plugin keeps running, and it is confined:
+// The status helper is confined:
 // fixed /usr/bin executables (no PATH lookup), an isolated interpreter (-I -S)
 // in a closed environment, its own process group so the whole tree is signalled
 // together, a byte budget on what it may send, and a deadline by which it must
-// have said something. The two other executables the plugin ever runs, kill(1)
-// for the group signal here and the Wispr launcher on a click (BarWidget.qml),
-// get the same treatment: an absolute path and a closed environment. The
-// README's "The helper's boundaries" has the summary.
+// have said something. The idle inhibitor, group signal and Wispr launcher
+// also use absolute paths and closed environments.
 //
 // Not keepLoaded: nothing here must survive a plugin hot-reload, and a kept
 // instance would keep running old code (and an old helper) until a shell
@@ -50,6 +49,7 @@ Scope {
   property bool helperMeter: false
   property bool helperReporting: false
   property bool logStale: false
+  property bool pastePending: false
   property string helperLogPath: "" // the log the running helper follows
   property real level: 0
   property var history: []
@@ -83,6 +83,8 @@ Scope {
 
   readonly property bool helperAvailable: helperProcess.running && helperReporting
   readonly property bool meterAvailable: helperAvailable && helperMeter && meterEnabled
+  readonly property bool idleHoldRequested: helperAvailable && !abandoning
+    && (state !== "idle" || pastePending)
   // Merge rule:
   //   listening   - PipeWire shows Wispr's capture stream, OR the log says
   //                 listening and has not gone stale (stale = 3 s after a
@@ -119,13 +121,15 @@ Scope {
 
   readonly property string helperPath: decodeURIComponent(
     Qt.resolvedUrl("helper/wispr_flow_status.py").toString().replace(/^file:\/\//, ""))
+  readonly property string inhibitorPath: decodeURIComponent(
+    Qt.resolvedUrl("helper/idle_inhibitor.py").toString().replace(/^file:\/\//, ""))
   // Every executable by absolute path; nothing is resolved through PATH.
   readonly property var helperCommand: {
     var command = [
       "/usr/bin/setsid",                          // its own session and process group
       "/usr/bin/setpriv", "--pdeathsig", "TERM",  // dies with the shell
       "/usr/bin/python3", "-I", "-S",             // no PYTHON* variables, no site or user packages
-      helperPath, "--log", resolvedLogPath
+      helperPath, "--log", resolvedLogPath, "--process-name=" + processName
     ]
     if (!meterEnabled) command.push("--no-meter")
     return command
@@ -138,6 +142,7 @@ Scope {
     "PIPEWIRE_RUNTIME_DIR": null,
     "PIPEWIRE_REMOTE": null
   })
+  readonly property var inhibitorEnvironment: ({ "DBUS_SESSION_BUS_ADDRESS": null })
 
   function isWisprCapture(node) {
     if (!node.ready || !node.properties) return false
@@ -178,6 +183,7 @@ Scope {
     retryDelay = 1000
     logPresent = data.log === true
     helperMeter = data.meter === true
+    pastePending = data.pasting === true
     var next = String(data.state || "idle")
     if (next !== logState) logState = next
     if (typeof data.level === "number" && state === "listening") pushLevel(data.level)
@@ -243,6 +249,7 @@ Scope {
       logState: logState,
       pipewireListening: pipewireListening,
       helperAvailable: helperAvailable,
+      idleHoldRequested: idleHoldRequested,
       meterAvailable: meterAvailable,
       logPresent: logPresent,
       degraded: degraded,
@@ -322,6 +329,22 @@ Scope {
     onTriggered: root.signalHelperGroup("KILL")
   }
 
+  // The D-Bus hold belongs to this process's connection. Unloading the
+  // process ends that connection and also covers plugin reload and disable.
+  Loader {
+    active: root.idleHoldRequested
+    sourceComponent: Process {
+      command: ["/usr/bin/python3", "-I", root.inhibitorPath]
+      clearEnvironment: true
+      environment: root.inhibitorEnvironment
+      stdinEnabled: true
+      running: true
+      stderr: SplitParser {
+        onRead: function(line) { console.warn("wispr-flow: idle inhibitor: " + line) }
+      }
+    }
+  }
+
   Process {
     id: helperProcess
     command: root.helperCommand
@@ -348,6 +371,7 @@ Scope {
       root.pending = ""
       root.abandoning = false
       root.helperReporting = false
+      root.pastePending = false
       root.helperLogPath = ""
       root.logState = "idle"
       if (root.destroying) return

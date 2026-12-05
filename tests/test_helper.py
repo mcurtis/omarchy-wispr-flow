@@ -16,6 +16,7 @@ sys.path.insert(0, HELPER_DIR)
 import wispr_flow_status as helper  # noqa: E402
 
 LISTENING = b"16:33:33.175 \xe2\x80\xba updateDictationStatus: listening { customAttributes: { uuid: 'x' } }"
+PASTE = "12:00:00.000 › Electron -> Helper: PasteText {request}\n".encode()
 
 
 def status_line(state):
@@ -202,6 +203,15 @@ class StatusTest(unittest.TestCase):
         self.assertTrue(self.status.expire())
         self.assertEqual(self.status.state, "idle")
         self.assertIsNone(self.status.remaining())
+
+    def test_paste_outlives_idle_but_expires(self):
+        self.status.feed([status_line("processing"), PASTE, status_line("idle")])
+        self.assertEqual(self.status.state, "idle")
+        self.assertTrue(self.status.pasting)
+        self.assertEqual(self.status.remaining(), helper.PASTE_GRACE)
+        self.now += helper.PASTE_GRACE
+        self.assertTrue(self.status.expire())
+        self.assertFalse(self.status.active)
 
 
 class LevelTest(unittest.TestCase):
@@ -434,7 +444,8 @@ class HelperProcessTest(unittest.TestCase):
 
     def test_follows_a_log_that_appears_later(self):
         self.start()
-        self.assertEqual(self.read(), {"state": "idle", "level": None, "log": False, "meter": False})
+        self.assertEqual(self.read(), {"state": "idle", "level": None, "log": False,
+                                       "meter": False, "pasting": False})
         os.makedirs(os.path.dirname(self.path))
         with open(self.path, "ab") as handle:
             handle.write(status_line("initializing"))
@@ -444,6 +455,26 @@ class HelperProcessTest(unittest.TestCase):
             handle.flush()
             record = self.read()
             self.assertEqual((record["state"], record["log"]), ("listening", True))
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux pidfds required")
+    def test_wispr_exit_releases_a_pending_paste(self):
+        os.makedirs(os.path.dirname(self.path))
+        with open(self.path, "wb") as log:
+            name = os.path.basename(os.path.realpath(sys.executable))
+            self.proc = spawn_helper(["--log", self.path, "--no-meter", "--process-name", name],
+                                     patch="h.PASTE_GRACE = 30")
+            self.assertEqual(self.read()["state"], "idle")
+            # The fake app exits while the paste is still pending. Its exit
+            # should end the hold immediately.
+            with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                  stdin=subprocess.PIPE, stdout=log) as wispr:
+                log.write(status_line("processing") + PASTE + status_line("idle"))
+                log.flush()
+                record = self.read()
+                self.assertEqual((record["state"], record["pasting"]), ("idle", True))
+                wispr.kill()
+                wispr.wait()
+                self.assertFalse(self.read()["pasting"])
 
     def test_heartbeat_repeats_the_record_while_nothing_changes(self):
         self.start(patch="h.HEARTBEAT = 0.3")
