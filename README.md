@@ -38,6 +38,11 @@ the full picture if it is (see [Degraded mode](#degraded-mode)). Clicking runs
 `/usr/bin/wispr-flow`, the AUR package's launcher. On a vertical bar the widget
 shows the glyph only.
 
+On Omarchy 4.6, the plugin keeps the screensaver, idle lock and automatic
+display blanking from starting during dictation. It keeps the hold for three
+seconds after Wispr requests its paste, to cover clipboard setup and input.
+Omarchy begins a fresh idle countdown when the hold ends.
+
 It replaces Wispr's own floating Flow bar, which you can then hide
 ([Hiding Wispr's Flow bar](#hiding-wisprs-flow-bar)).
 
@@ -163,8 +168,7 @@ setting it uses changes.
 
 ### The helper's boundaries
 
-The helper is the only process the plugin keeps running, and it is kept on a
-short leash:
+The status helper is kept on a short leash:
 
 - **Fixed executables, closed environment.** The shell starts it as
   `/usr/bin/setsid /usr/bin/setpriv --pdeathsig TERM /usr/bin/python3 -I -S
@@ -196,6 +200,12 @@ short leash:
   `DISPLAY`, `XAUTHORITY`, the D-Bus session address and the cursor theme and
   size), each only when the shell has it. Loader variables such as
   `LD_PRELOAD` reach neither.
+- **A scoped idle hold.** While dictation is active, a separate client uses
+  Omarchy 4.6's ScreenSaver D-Bus service. The client uses the system PyGObject
+  that Omarchy installs for that service and inherits only the session bus
+  address. The hold ends if either helper or the shell exits. When the status
+  helper can identify the Wispr process writing the log, its exit also ends
+  the hold promptly. Otherwise the existing stale-state timeouts apply.
 
 ### Degraded mode
 
